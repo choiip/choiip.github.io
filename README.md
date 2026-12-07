@@ -20,6 +20,7 @@ A minimalist, vanilla JavaScript arcade hub featuring a collection of self-conta
 | **Neural Strike** | ⚡ | Sync to the data stream and breach the corporate mainframe. |
 | **Gravity Faller** | 🌀 | Rotate gravity, land soft, break glass at speed. |
 | **Starbreaker** | ☄️ | Blast the neon asteroid belt. Rocks split, speed climbs, three hits and you’re done. |
+| **Scorched Earth** | 💥 | Classic artillery duel over destructible terrain. Earn what you deal, buy bigger boom. |
 
 
 ## 🛠️ Technical Architecture

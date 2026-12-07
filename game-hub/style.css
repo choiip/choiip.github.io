@@ -281,6 +281,11 @@ body {
     --card-accent-glow: rgba(52, 211, 153, 0.35);
 }
 
+.game-card[data-game='scorched-earth'] {
+    --card-accent: #fb7185;
+    --card-accent-glow: rgba(251, 113, 133, 0.35);
+}
+
 .game-icon {
     display: grid;
     place-items: center;

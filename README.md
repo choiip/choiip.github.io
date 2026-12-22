@@ -21,6 +21,7 @@ A minimalist, vanilla JavaScript arcade hub featuring a collection of self-conta
 | **Gravity Faller** | 🌀 | Rotate gravity, land soft, break glass at speed. |
 | **Starbreaker** | ☄️ | Blast the neon asteroid belt. Rocks split, speed climbs, three hits and you’re done. |
 | **Scorched Earth** | 💥 | Classic artillery duel over destructible terrain. Earn what you deal, buy bigger boom. |
+| **Scoundrel** | 🃏 | Solitaire dungeon crawl. Fight monsters, bind degrading weapons, sip potions — survive the 44-card deck. |
 
 
 ## 🛠️ Technical Architecture

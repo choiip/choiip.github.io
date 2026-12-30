@@ -1,7 +1,7 @@
 # Product Requirements Document (PRD): Breakout
 
 ## 1. Product Overview
-Breakout is a classic arcade game where the player controls a paddle to bounce a ball against a wall of bricks. The objective is to destroy all the bricks to win the game, while preventing the ball from falling past the paddle. Destroyed bricks may drop catchable power-up capsules, and the ball gradually accelerates as the wall breaks down.
+Breakout is a classic arcade game where the player controls a paddle to bounce a ball against a wall of bricks. The walls return endlessly: clearing every brick of a wave regenerates the next wave with a new layout while score and lives carry over, and the run ends only when the player runs out of lives. Destroyed bricks may drop catchable power-up capsules, and the ball gradually accelerates as the wall breaks down.
 
 ## 2. Game Mechanics
 
@@ -9,7 +9,7 @@ Breakout is a classic arcade game where the player controls a paddle to bounce a
 - **Canvas Dimensions**: 480 $\times$ 320 px.
 - **Paddle**: A horizontal bar at the bottom of the screen.
 - **Ball**: A circular projectile that bounces off walls, the paddle, and bricks.
-- **Bricks**: A grid of bricks (3 rows $\times$ 5 columns) arranged at the top of the screen.
+- **Bricks**: A grid of bricks (3 rows $\times$ 5 columns) arranged at the top of the screen. Each wave uses one layout from a cycling pattern set (§2.5); not every cell is necessarily filled.
 
 ### 2.2 Physics and Movement
 - **Ball Trajectory**: The ball moves at a constant speed, reflecting off the top, left, and right walls.
@@ -17,7 +17,7 @@ Breakout is a classic arcade game where the player controls a paddle to bounce a
     - The ball reflects off the paddle.
     - **Angle Bounce**: The return angle of the ball is determined by where it hits the paddle (hitting the edges creates a sharper angle).
 - **Brick Collision**: When the ball hits a brick, the brick is destroyed, the ball reflects, and the player earns points.
-- **Difficulty Ramp**: Ball speed increases by 3% per destroyed brick, capped at +50% of base speed.
+- **Difficulty Ramp**: Ball speed increases by 3% per destroyed brick, capped at +50% of base speed; the ramp resets at the start of every wave. Each wave also raises the base ball speed by 5% (capped at +60% of the original base speed, reached at wave 13).
 
 ### 2.3 Ready Launch and Lives
 - **Sticky Start**: The game (and every subsequent life) begins in a `ready` state with the ball parked on the paddle center. The player may move the paddle freely, then launches with `Space` (keyboard) or a tap (touch). Launch angle is $\pm15°$ off vertical.
@@ -38,13 +38,25 @@ Destroyed bricks have a 25% chance to drop a falling capsule (rounded pill, $\ap
 
 Drop weights: Expand 20, Slow 18, Catch 15, Multi 15, Shrink 15, Fast 10, Extra Life 5. Active timed effects are shown top-left with a shrinking countdown bar.
 
-### 2.5 Win/Loss Conditions
-- **Win**: All bricks in the grid are destroyed.
+### 2.5 Waves (Endless Regeneration) and Loss
+- **Wave Clear**: When every brick of the current wave is destroyed, the wave ends without a win screen: the player earns a wave-clear bonus ($+100 \times$ the cleared wave number), a confetti celebration plays, and a fresh wall regenerates instantly as the next wave. The ball stays in play, the per-brick speed ramp resets, and score and lives carry over. The game never ends by clearing waves.
+- **Pattern Cycle**: Waves cycle through five layouts (top row first, `'1'` = brick):
+
+| Wave | Layout | Pattern | Bricks |
+| :---: | :--- | :--- | :---: |
+| 1 | Full wall | `11111 / 11111 / 11111` | 15 |
+| 2 | Pyramid | `00100 / 01110 / 11111` | 9 |
+| 3 | Checkerboard | `10101 / 01010 / 10101` | 8 |
+| 4 | Sandwich | `11111 / 00000 / 11111` | 10 |
+| 5 | Diamond | `01110 / 01010 / 01110` | 8 |
+
+Wave 6 onward repeats the cycle at a higher base speed.
 - **Loss**: All lives are lost.
 
 ### 2.6 Scoring
 - **Brick**: $10 \times$ current speed multiplier (so the ramp and effects scale the payout; minimum $\approx$6).
 - **Catch bonus**: +25 for any positive capsule, +100 for Extra Life. Negative capsules award nothing.
+- **Wave clear**: $+100 \times$ the number of the wave just cleared (e.g., +100 for wave 1, +200 for wave 2).
 
 ## 3. User Interface (UI)
 
@@ -56,7 +68,7 @@ Drop weights: Expand 20, Slow 18, Catch 15, Multi 15, Shrink 15, Fast 10, Extra 
 - **Paddle**: A neon-glow gradient bar (glow shifts amber while the Catch effect is active).
 - **Ball**: A glowing sphere with a radial gradient.
 - **Capsules**: Gradient pills with a colored glow and a dark letter glyph.
-- **HUD**: Score counter and a mute toggle above the canvas; lives and active-effect strip drawn inside the canvas.
+- **HUD**: Score counter, wave counter, and a mute toggle above the canvas; lives and active-effect strip drawn inside the canvas.
 
 ### 3.2 Controls
 | Action | Keyboard | Touch |
@@ -67,7 +79,7 @@ Drop weights: Expand 20, Slow 18, Catch 15, Multi 15, Shrink 15, Fast 10, Extra 
 | Mute music & SFX | — | Mute button (HUD) |
 
 ### 3.3 Game Over state
-- **Modal**: Displays "You Win!" or "Game Over" along with the final score.
+- **Modal**: Displays "Game Over" along with the final score (there is no win state; runs end only when lives run out).
 - **Persistence**: High scores are saved to `localStorage` under the key `breakout_highscores`.
 - **Score Submission**: Allows players to enter up to 3 initials to record their score.
 
@@ -84,7 +96,8 @@ Drop weights: Expand 20, Slow 18, Catch 15, Multi 15, Shrink 15, Fast 10, Extra 
 - **Flash**: A white radial flash appears at the point of impact when a brick is broken.
 - **Squeezing/Squash**: The ball undergoes a brief "squash and stretch" animation upon colliding with walls or the paddle.
 - **Screen Shake**: Triggered when bricks are destroyed, the ball launches, or a life is lost.
-- **Confetti**: Spawns across the screen upon winning the game.
+- **Confetti**: Spawns across the screen when a wave is cleared.
+- **Wave Clear**: A floating `WAVE n CLEAR +bonus` message, a short screen shake, and the victory arpeggio mark each wave transition.
 - **Capsule Bob**: Falling capsules sway gently to draw the eye; catch bursts spawn colored sparks and a floating label (e.g., `WIDE +25`).
 - **Launch Hint**: A pulsing "PRESS SPACE / TAP TO LAUNCH" prompt during the `ready` state.
 

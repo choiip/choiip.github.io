@@ -17,6 +17,11 @@ export function init(container) {
     scoreDisplay.style.marginBottom = '0';
     scoreDisplay.textContent = 'Score: 0';
 
+    const waveDisplay = document.createElement('div');
+    waveDisplay.className = 'score-display';
+    waveDisplay.style.marginBottom = '0';
+    waveDisplay.textContent = 'Wave: 1';
+
     const muteBtn = document.createElement('button');
     muteBtn.type = 'button';
     muteBtn.className = 'btn btn-ghost';
@@ -28,7 +33,7 @@ export function init(container) {
     touchHint.className = 'touch-hint';
     touchHint.textContent = 'Drag across the court to move the paddle. Tap to launch and catch falling power-ups.';
 
-    hudRow.append(scoreDisplay, muteBtn);
+    hudRow.append(scoreDisplay, waveDisplay, muteBtn);
     container.append(hudRow, canvas, touchHint);
 
     const ctx = canvas.getContext('2d');
@@ -44,7 +49,7 @@ export function init(container) {
     musicGain.connect(audioCtx.destination);
 
     function playSound(freq, type, duration) {
-        if (muted) return;
+        if (muted || destroyed) return; // destroyed: pending arpeggio timeouts must not touch a closed AudioContext
         if (audioCtx.state === 'suspended') audioCtx.resume();
         const osc = audioCtx.createOscillator();
         const gain = audioCtx.createGain();
@@ -170,7 +175,10 @@ export function init(container) {
     const PHYS_MS = 1000 / 60; // fixed physics timestep
     const baseSpeed = Math.hypot(2, 2); // original ball pace
     const RAMP_PER_BRICK = 0.03; // +3% speed per destroyed brick
-    const RAMP_CAP = 1.5; // ...capped at +50%
+    const RAMP_CAP = 1.5; // ...capped at +50%, resets every wave
+    const WAVE_SPEED_STEP = 0.05; // +5% base speed per wave cleared
+    const WAVE_SPEED_CAP = 1.6; // ...capped at +60% (reached at wave 13)
+    const WAVE_BONUS_BASE = 100; // wave-clear bonus = base x wave number cleared
     const START_LIVES = 3;
     const MAX_LIVES = 5;
     const MAX_BALLS = 7;
@@ -201,6 +209,7 @@ export function init(container) {
     let lastFrame = 0;
     let accumulator = 0;
     let bricksDestroyed = 0;
+    let wave = 1;
 
     // Paddle
     let paddleX = (canvas.width - paddleWidth) / 2;
@@ -221,21 +230,34 @@ export function init(container) {
     let squash = { age: 1, dur: 0.12, axis: 'y' };
     let shake = { mag: 0, start: 0, dur: 0 };
 
+    // Wave layouts, cycled in order: one 3x5 pattern per wave ('1' = brick, top row first)
+    const WAVE_PATTERNS = [
+        ['11111', '11111', '11111'], // Full wall
+        ['00100', '01110', '11111'], // Pyramid
+        ['10101', '01010', '10101'], // Checkerboard
+        ['11111', '00000', '11111'], // Sandwich
+        ['01110', '01010', '01110'] // Diamond
+    ];
+
     const bricks = [];
-    function buildBricks() {
+    let bricksTotal = 0;
+    function buildBricks(pattern) {
         bricks.length = 0;
+        bricksTotal = 0;
         for (let c = 0; c < brickColumnCount; c++) {
             bricks[c] = [];
             for (let r = 0; r < brickRowCount; r++) {
+                const present = pattern[r][c] === '1';
+                if (present) bricksTotal += 1;
                 bricks[c][r] = {
                     x: c * (brickWidth + brickPadding) + brickOffsetLeft,
                     y: r * (brickHeight + brickPadding) + brickOffsetTop,
-                    status: 1
+                    status: present ? 1 : 0
                 };
             }
         }
     }
-    buildBricks();
+    buildBricks(WAVE_PATTERNS[0]);
 
     // Static background gradient (created once)
     const bgGradient = ctx.createLinearGradient(0, 0, 0, canvas.height);
@@ -253,9 +275,13 @@ export function init(container) {
         return Math.max(0, Math.min(px, canvas.width - paddleW()));
     }
 
+    function waveFactor() {
+        return Math.min(WAVE_SPEED_CAP, 1 + WAVE_SPEED_STEP * (wave - 1));
+    }
+
     function speedMultiplier() {
         const ramp = Math.min(RAMP_CAP, 1 + bricksDestroyed * RAMP_PER_BRICK);
-        return ramp * (effects.slow ? 0.6 : 1) * (effects.speed ? 1.35 : 1);
+        return waveFactor() * ramp * (effects.slow ? 0.6 : 1) * (effects.speed ? 1.35 : 1);
     }
 
     // ---------------- Controls ----------------
@@ -577,10 +603,7 @@ export function init(container) {
                         triggerShake(3, 0.15);
                         triggerSquash(overlapX < overlapY ? 'x' : 'y');
 
-                        if (bricksDestroyed >= brickRowCount * brickColumnCount) {
-                            winGame();
-                            break outer;
-                        }
+                        if (bricksDestroyed >= bricksTotal) nextWave();
                         break outer;
                     }
                 }
@@ -887,15 +910,24 @@ export function init(container) {
     }
 
     // ---------------- Game flow ----------------
-    function winGame() {
-        gameState = 'over';
-        clearPowerUps();
-        // Little victory arpeggio
+    // Endless regeneration: clearing a wall never ends the run — it starts the next wave.
+    function nextWave() {
+        const cleared = wave;
+        wave += 1;
+        const bonus = WAVE_BONUS_BASE * cleared;
+        addScore(bonus);
+        // Little victory arpeggio + confetti, reused as the wave-clear celebration
         playSound(523, 'sine', 0.15);
         setTimeout(() => playSound(659, 'sine', 0.15), 150);
         setTimeout(() => playSound(784, 'sine', 0.25), 300);
         spawnConfetti();
-        showGameOverModal('You Win!');
+        triggerShake(3, 0.2);
+        if (!reducedMotion) {
+            floaters.push({ x: canvas.width / 2, y: canvas.height / 2 - 20, age: 0, text: `WAVE ${cleared} CLEAR  +${bonus}`, color: '#fdba74' });
+        }
+        bricksDestroyed = 0; // the per-brick speed ramp restarts each wave
+        buildBricks(WAVE_PATTERNS[(wave - 1) % WAVE_PATTERNS.length]);
+        waveDisplay.textContent = `Wave: ${wave}`;
     }
 
     function setBlur(on) {
@@ -1020,6 +1052,8 @@ export function init(container) {
         scoreDisplay.textContent = 'Score: 0';
         lives = START_LIVES;
         bricksDestroyed = 0;
+        wave = 1;
+        waveDisplay.textContent = 'Wave: 1';
         paddleX = clampPaddle((canvas.width - paddleWidth) / 2);
         rightPressed = false;
         leftPressed = false;
@@ -1031,7 +1065,7 @@ export function init(container) {
         squash = { age: 1, dur: 0.12, axis: 'y' };
         shake = { mag: 0, start: 0, dur: 0 };
         clearPowerUps();
-        buildBricks();
+        buildBricks(WAVE_PATTERNS[0]);
         stickNewBall();
 
         accumulator = 0;

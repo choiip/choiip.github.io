@@ -11,9 +11,11 @@ export function init(container) {
     const CAR_HW = 1.3;              // car half-width (world units)
     const CAR_Z_NEAR = PLAYER_Z - 1.5; // car rear
     const CAR_Z_FAR = PLAYER_Z + 1.5;  // car front
-    const ROAD_W = 6.2;              // road half-width
     const LANE_W = 4;                // lane spacing
-    const LANE_X = [-LANE_W, 0, LANE_W];
+    let LANE_COUNT = 5;              // chosen in the pre-run menu (3–5)
+    let LANE_X = [];                 // lane centre x positions (set by configureLanes)
+    let ROAD_W = 10.2;               // road half-width (outermost lane edge + margin)
+    let laneDividers = [];           // x positions of the dashed lane divider lines
     const DRAW_Z = 190;              // draw distance
     const Z_NEAR = 6.05;             // road surface meets the canvas bottom
     const BAND_LEN = 4;              // road band length
@@ -22,6 +24,11 @@ export function init(container) {
     const RAMP = (MAX_SPEED - BASE_SPEED) / 2500;
     const SHIELDS_MAX = 3;
     const TWEEN_MS = 0.12;
+    const TURBO_MULT = 1.35;            // speed-cap multiplier while turbo is active
+    const TURBO_DURATIONS = [3, 5, 10]; // seconds, random per orb pickup
+    const STEER_LOCK_MIN = 0.4;         // s — opposite-direction steer lock after a lane change
+    const STEER_LOCK_RANGE = 0.2;
+    const TRAFFIC_SPD = 20;             // average traffic forward speed (units/s)
 
     // ---------- DOM ----------
     const canvas = document.createElement('canvas');
@@ -30,7 +37,7 @@ export function init(container) {
     canvas.className = 'game-canvas';
     canvas.style.touchAction = 'none';
     canvas.setAttribute('role', 'img');
-    canvas.setAttribute('aria-label', 'Neon Glide: a 3D lane-dodging racer. Use the left and right arrow keys, or swipe left and right, to change lanes.');
+    canvas.setAttribute('aria-label', 'Neon Glide: a 3D lane-dodging racer among moving traffic. Use the left and right arrow keys, or swipe left and right, to change lanes. Grab turbo orbs for a speed boost.');
 
     const scoreDisplay = document.createElement('div');
     scoreDisplay.className = 'score-display';
@@ -38,7 +45,7 @@ export function init(container) {
 
     const touchHint = document.createElement('p');
     touchHint.className = 'touch-hint';
-    touchHint.textContent = 'Swipe left/right to change lanes · Dodge the neon traffic.';
+    touchHint.textContent = 'Swipe left/right to change lanes · Weave through traffic · Grab turbo orbs.';
 
     container.append(scoreDisplay, canvas, touchHint);
 
@@ -82,13 +89,13 @@ export function init(container) {
     function resumeAudio() {
         if (audioCtx.state === 'suspended') audioCtx.resume();
     }
-    function blip(freq, type, dur, vol = 0.08, sweepTo = null) {
+    function blip(freq, type, dur, vol = 0.08, sweepTo = null, delay = 0) {
         resumeAudio();
         if (audioCtx.state !== 'running') return;
         const osc = audioCtx.createOscillator();
         const gain = audioCtx.createGain();
         osc.type = type;
-        const t0 = audioCtx.currentTime;
+        const t0 = audioCtx.currentTime + delay;
         osc.frequency.setValueAtTime(freq, t0);
         if (sweepTo) osc.frequency.exponentialRampToValueAtTime(sweepTo, t0 + dur);
         gain.gain.setValueAtTime(vol, t0);
@@ -114,6 +121,58 @@ export function init(container) {
     const gestureResume = () => resumeAudio();
     window.addEventListener('keydown', gestureResume, { once: true });
     window.addEventListener('pointerdown', gestureResume, { once: true });
+
+    // ---------- Music (procedural synthwave loop, scheduled from the rAF loop) ----------
+    const musicGain = audioCtx.createGain();
+    musicGain.gain.value = 0;
+    musicGain.connect(audioCtx.destination);
+    // Am – F – C – G, one chord per 8 sixteenth-steps (32-step loop)
+    const CHORDS = [
+        { bass: 55.00, arp: [220.00, 261.63, 329.63, 440.00] }, // Am
+        { bass: 43.65, arp: [174.61, 220.00, 261.63, 349.23] }, // F
+        { bass: 65.41, arp: [261.63, 329.63, 392.00, 523.25] }, // C
+        { bass: 49.00, arp: [196.00, 246.94, 293.66, 392.00] }  // G
+    ];
+    const music = { nextNote: 0, step: 0 };
+    function musicNote(freq, t, dur, type, vol) {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = type;
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.exponentialRampToValueAtTime(vol, t + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+        osc.connect(gain);
+        gain.connect(musicGain);
+        osc.start(t);
+        osc.stop(t + dur + 0.05);
+    }
+    // Called each running frame; schedules ~0.3s of notes ahead. Turbo swaps in a
+    // faster tempo, driving bass, and an octave-up arpeggio.
+    function scheduleMusic() {
+        if (audioCtx.state !== 'running') return;
+        const now = audioCtx.currentTime;
+        if (music.nextNote < now - 0.25) music.nextNote = now; // resync after suspend/background
+        const turbo = turboT > 0;
+        const bpm = turbo ? 132 : 100;
+        const stepDur = 60 / bpm / 4;
+        const ahead = now + 0.3;
+        while (music.nextNote < ahead) {
+            const chord = CHORDS[(music.step >> 3) & 3];
+            const s16 = music.step & 7;
+            const t = music.nextNote;
+            // Bass: eighth-note pulse normally, driving sixteenths in turbo
+            if (turbo || s16 % 2 === 0) {
+                musicNote(chord.bass * (s16 % 4 === 2 ? 2 : 1), t, stepDur * 0.9, 'sawtooth', turbo ? 0.16 : 0.13);
+            }
+            // Arpeggio: 16th-note cycle, an octave up in turbo
+            musicNote(chord.arp[music.step & 3] * (turbo ? 2 : 1), t, stepDur * 0.8, 'square', turbo ? 0.05 : 0.04);
+            // Hat tick on off-beats
+            if (s16 % 2 === 1) musicNote(6000, t, 0.03, 'square', 0.012);
+            music.nextNote += stepDur;
+            music.step = (music.step + 1) & 31;
+        }
+    }
 
     // ---------- Backdrop (pre-rendered offscreen) ----------
     const skyCanvas = document.createElement('canvas');
@@ -215,7 +274,8 @@ export function init(container) {
     const PARTICLE_COLORS = ['#fbbf24', '#fb7185', '#f472b6', '#22d3ee', '#e2e8f0'];
 
     // ---------- State ----------
-    let state = 'countdown'; // countdown | running | crashing | over
+    let state = 'menu'; // menu | countdown | running | crashing | over
+    let laneChoice = 5;  // lanes per run, chosen in the pre-run menu (3–5)
     let distance = 0;
     let speed = BASE_SPEED;
     let speedPenalty = 1;
@@ -224,13 +284,13 @@ export function init(container) {
     let nears = 0;
     let score = 0;
     let bestScore = 0;
-    let carLane = 1;
+    let carLane = 2;
     let carX = 0;
     let camX = 0;
     let bank = 0;
     let tween = null;
     let pendingLane = null;
-    let obstacles = []; // { s, cx, hw, d, h, colorIdx, passed, hit } sorted by s (nearest first)
+    let obstacles = []; // traffic: { s, cx, hw, d, h, spd, kind, colorIdx, passed, hit }
     let particles = [];
     let floaters = [];
     let nextSpawnS = 70;
@@ -243,6 +303,14 @@ export function init(container) {
     let shakeDur = 0.2;
     let shakeT = 1;
     let warpIntensity = 0;
+    let steerLock = 0;        // s remaining where opposite steering is locked
+    let steerLockMax = 1;
+    let steerRejectT = 0;     // visual recoil timer on a blocked steer
+    let lastSteerDir = 0;
+    let turboT = 0;           // s remaining of turbo boost
+    let turboDur = 0;
+    let pickups = [];         // turbo orbs: { s, cx, spd, taken }
+    let nextPickupS = 320;
     let lastScoreShown = -1;
     let destroyed = false;
     let overlayOpen = false;
@@ -334,52 +402,78 @@ export function init(container) {
         if (d < 300) return ['barrier', 'barrier', 'blocker'];
         if (d < 800) return ['barrier', 'blocker', 'pillar', 'slalom'];
         if (d < 1500) return ['barrier', 'blocker', 'pillar', 'slalom', 'stagger'];
-        return ['blocker', 'pillar', 'slalom', 'slalom', 'stagger', 'stagger'];
+        if (d < 2600) return ['pillar', 'slalom', 'stagger', 'stagger', 'convoy'];
+        return ['blocker', 'pillar', 'slalom', 'stagger', 'convoy', 'rush'];
     }
 
-    function addBox(s, cx, hw, d, h, colorIdx) {
-        obstacles.push({ s, cx, hw, d, h, colorIdx, passed: false, hit: false });
+    function addCar(s, cx, kind, colorIdx, tSpd, dims) {
+        const base = kind === 'truck'
+            ? { hw: 1.8, d: 4.6, h: 2.9, spd: tSpd * 0.7 }
+            : { hw: CAR_HW, d: 3.0, h: 1.7, spd: tSpd };
+        obstacles.push(Object.assign(base, dims, { s, cx, kind, colorIdx, passed: false, hit: false }));
     }
 
     function nextLane(l, dir) {
         let nl = l + dir;
-        if (nl < 0 || nl > 2) nl = l - dir;
+        if (nl < 0 || nl > LANE_COUNT - 1) nl = l - dir;
         return nl;
     }
 
     function spawnPattern(s) {
         const pool = tierPool();
         const type = pool[(Math.random() * pool.length) | 0];
+        const tSpd = 16 + Math.random() * 8;               // this pattern's traffic speed
+        const closing = Math.max(30, speed - TRAFFIC_SPD); // player-vs-traffic approach rate
+        const rndLane = () => (Math.random() * LANE_COUNT) | 0;
         if (type === 'barrier') {
-            addBox(s, LANE_X[(Math.random() * 3) | 0], 1.7, 1.6, 1.5, 0);
-            return 1.6;
+            addCar(s, LANE_X[rndLane()], 'car', (Math.random() * 3) | 0, tSpd);
+            return 3.0;
         }
         if (type === 'blocker') {
-            addBox(s, Math.random() < 0.5 ? -2 : 2, 4.0, 1.8, 2.2, 1);
-            return 1.8;
+            // wide truck spanning two adjacent lanes, centred on a divider
+            addCar(s, laneDividers[(Math.random() * laneDividers.length) | 0], 'truck', 1, tSpd, { hw: 3.5, d: 5.2, h: 3.0 });
+            return 5.2;
         }
         if (type === 'pillar') {
-            const free = (Math.random() * 3) | 0;
-            for (let i = 0; i < 3; i++) {
-                if (i !== free) addBox(s, LANE_X[i], 0.8, 1.2, 3.2, 2);
+            // all lanes filled but one, forcing a full-width weave
+            const free = rndLane();
+            for (let i = 0; i < LANE_COUNT; i++) {
+                if (i !== free) addCar(s, LANE_X[i], 'car', 2, tSpd);
             }
-            return 1.2;
+            return 3.0;
         }
-        // slalom / stagger: three single-lane barriers staggered in z
-        const step = Math.max(12, speed * 0.5);
-        const a = (Math.random() * 3) | 0;
+        if (type === 'convoy') {
+            // two abreast flanking one gap, then a follow-up car in the gap lane
+            const gap = rndLane();
+            const step = closing * 1.0;
+            if (gap > 0) addCar(s, LANE_X[gap - 1], 'car', gap - 1, tSpd);
+            if (gap < LANE_COUNT - 1) addCar(s, LANE_X[gap + 1], 'car', gap + 1, tSpd);
+            addCar(s + step, LANE_X[gap], 'car', (gap + 1) % 3, tSpd);
+            return step + 3.0;
+        }
+        // slalom / stagger / rush: a weave of single-lane cars
+        const step = type === 'rush' ? Math.max(13, closing * 0.45)
+            : type === 'stagger' ? Math.max(16, closing * 0.75)
+            : Math.max(14, closing * 0.55);
+        const count = type === 'rush' ? 4 + ((Math.random() * 2) | 0) : 3;
+        const a = rndLane();
         let lanes;
         if (type === 'stagger') {
-            const b = (a + (Math.random() < 0.5 ? 1 : 2)) % 3;
+            const b = (a + (Math.random() < 0.5 ? 1 : LANE_COUNT - 1)) % LANE_COUNT;
             lanes = [a, b, a];
         } else {
             const dir = Math.random() < 0.5 ? 1 : -1;
-            lanes = [a, nextLane(a, dir), nextLane(nextLane(a, dir), dir)];
+            lanes = [a];
+            let l = a;
+            for (let i = 1; i < count; i++) {
+                l = nextLane(l, dir);
+                lanes.push(l);
+            }
         }
-        for (let i = 0; i < 3; i++) {
-            addBox(s + i * step, LANE_X[lanes[i]], 1.7, 1.6, 1.5, 0);
+        for (let i = 0; i < lanes.length; i++) {
+            addCar(s + i * step, LANE_X[lanes[i]], 'car', 0, tSpd);
         }
-        return 2 * step + 1.6;
+        return (lanes.length - 1) * step + 3.0;
     }
 
     // ---------- Game flow ----------
@@ -392,6 +486,7 @@ export function init(container) {
 
     function hitObstacle(ob) {
         ob.hit = true;
+        turboT = 0; // a crash cancels any active turbo boost
         const zc = ob.s - distance + ob.d / 2;
         spawnShards(px(ob.cx, zc), pyw(zc, ob.h / 2), ob.colorIdx, 16);
         shields--;
@@ -410,6 +505,21 @@ export function init(container) {
             blip(110, 'sine', 0.25, 0.12, 55);
             blip(70, 'square', 0.3, 0.06, 40);
         }
+    }
+
+    function collectTurbo(p) {
+        turboDur = TURBO_DURATIONS[(Math.random() * TURBO_DURATIONS.length) | 0];
+        turboT = turboDur;
+        const zc = Math.min(Math.max(p.s - distance, 3), 30);
+        const sx = px(p.cx, zc);
+        const sy = pyw(zc, 1.2);
+        spawnSparks(sx, sy);
+        floaters.push({ x: sx, y: sy - 16, text: `TURBO ${turboDur}s!`, t: 0 });
+        blip(523, 'square', 0.09, 0.06);
+        blip(659, 'square', 0.09, 0.06, null, 0.08);
+        blip(784, 'square', 0.09, 0.06, null, 0.16);
+        blip(1046, 'square', 0.18, 0.06, null, 0.24);
+        startShake(3, 0.15);
     }
 
     function checkCollisions() {
@@ -536,12 +646,94 @@ export function init(container) {
         againBtn.addEventListener('click', () => {
             overlay.remove();
             overlayOpen = false;
-            resetRun();
+            showMenu();
         });
 
         overlay.querySelector('#racer-home').addEventListener('click', () => {
             window.dispatchEvent(new CustomEvent('hub:home'));
         });
+    }
+
+    // ---------- Pre-run menu (lane count selection) ----------
+    function configureLanes(n) {
+        LANE_COUNT = Math.max(3, Math.min(5, n | 0));
+        LANE_X = [];
+        for (let i = 0; i < LANE_COUNT; i++) LANE_X.push((i - (LANE_COUNT - 1) / 2) * LANE_W);
+        ROAD_W = ((LANE_COUNT - 1) / 2) * LANE_W + 2.2; // outermost lane edge + margin
+        laneDividers = [];
+        for (let i = 0; i < LANE_COUNT - 1; i++) laneDividers.push(LANE_X[i] + LANE_W / 2);
+    }
+
+    const menuOverlay = document.createElement('div');
+    menuOverlay.className = 'modal-overlay';
+    menuOverlay.hidden = true;
+    menuOverlay.innerHTML = `
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="racer-menu-title">
+            <h2 id="racer-menu-title">Neon Glide</h2>
+            <p class="menu-sub">Choose your road</p>
+            <div class="lane-picker" role="radiogroup" aria-label="Number of lanes">
+                <button type="button" class="btn btn-ghost lane-btn" role="radio" aria-checked="false" data-lanes="3">3<span class="lane-btn-sub">lanes</span></button>
+                <button type="button" class="btn btn-ghost lane-btn" role="radio" aria-checked="false" data-lanes="4">4<span class="lane-btn-sub">lanes</span></button>
+                <button type="button" class="btn btn-ghost lane-btn" role="radio" aria-checked="true" data-lanes="5">5<span class="lane-btn-sub">lanes</span></button>
+            </div>
+            <div class="modal-actions">
+                <button type="button" id="racer-start" class="btn btn-primary">Start Race</button>
+            </div>
+        </div>`;
+    container.appendChild(menuOverlay);
+
+    const laneBtns = Array.from(menuOverlay.querySelectorAll('.lane-btn'));
+    const startBtn = menuOverlay.querySelector('#racer-start');
+
+    function setLaneChoice(n) {
+        laneChoice = Math.max(3, Math.min(5, n | 0));
+        for (const b of laneBtns) b.setAttribute('aria-checked', String(Number(b.dataset.lanes) === laneChoice));
+        // Rebuild the road for the new lane count and re-centre the preview car
+        configureLanes(laneChoice);
+        carLane = (LANE_COUNT / 2) | 0;
+        carX = LANE_X[carLane];
+        tween = null;
+    }
+
+    for (const b of laneBtns) {
+        b.addEventListener('click', () => { resumeAudio(); setLaneChoice(Number(b.dataset.lanes)); });
+    }
+    startBtn.addEventListener('click', () => { resumeAudio(); startRace(); });
+
+    function showMenu() {
+        resetRun();
+        state = 'menu';
+        overlayOpen = true;
+        setLaneChoice(laneChoice);
+        menuOverlay.hidden = false;
+        startBtn.focus();
+    }
+
+    function startRace() {
+        menuOverlay.hidden = true;
+        overlayOpen = false;
+        resetRun();
+    }
+
+    function menuKeydown(e) {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === '1' || e.key === '2' || e.key === '3') {
+            e.preventDefault();
+            resumeAudio();
+            const order = [3, 4, 5];
+            let next;
+            if (e.key === '1') next = 0;
+            else if (e.key === '2') next = 1;
+            else if (e.key === '3') next = 2;
+            else next = (order.indexOf(laneChoice) + (e.key === 'ArrowRight' ? 1 : order.length - 1)) % order.length;
+            setLaneChoice(order[next]);
+        } else if (e.code === 'Space' || e.code === 'Enter') {
+            // A focused button handles its own activation natively
+            const t = document.activeElement;
+            if (t && t.classList && (t.classList.contains('lane-btn') || t.id === 'racer-start')) return;
+            e.preventDefault();
+            resumeAudio();
+            startRace();
+        }
     }
 
     // ---------- Lane control ----------
@@ -551,22 +743,33 @@ export function init(container) {
     }
 
     function laneChange(dir) {
-        if (destroyed || state === 'crashing' || state === 'over') return;
+        if (destroyed || (state !== 'countdown' && state !== 'running')) return;
         const current = tween ? tween.lane : carLane;
         const want = current + dir;
-        if (want < 0 || want > 2) return;
-        if (tween) {
-            pendingLane = want;
+        if (want < 0 || want > LANE_COUNT - 1) return;
+        // After a lane change, steering back the other way is locked briefly
+        if (steerLock > 0 && dir === -lastSteerDir) {
+            steerRejectT = 0.22;
+            blip(95, 'square', 0.07, 0.04, 60);
             return;
         }
-        startTween(want);
+        if (tween) {
+            pendingLane = want;
+        } else {
+            startTween(want);
+        }
+        lastSteerDir = dir;
+        steerLockMax = steerLock = STEER_LOCK_MIN + Math.random() * STEER_LOCK_RANGE;
     }
 
     // ---------- Update ----------
     function update(dt) {
         if (destroyed) return;
 
-        if (state === 'countdown') {
+        if (state === 'menu') {
+            // Idle road scroll behind the pre-run menu (no traffic, no music)
+            distance += 12 * dt;
+        } else if (state === 'countdown') {
             const prev = Math.ceil(countdownT);
             countdownT -= dt;
             const cur = Math.ceil(countdownT);
@@ -579,10 +782,39 @@ export function init(container) {
         } else if (state === 'running') {
             goT = Math.max(0, goT - dt);
             invuln = Math.max(0, invuln - dt);
+            if (turboT > 0) {
+                turboT = Math.max(0, turboT - dt);
+                if (turboT === 0) blip(320, 'sine', 0.3, 0.05, 110); // boost expired
+            }
             speedPenalty += (1 - speedPenalty) * Math.min(1, dt * 0.8);
-            speed = Math.min(MAX_SPEED, BASE_SPEED + distance * RAMP) * speedPenalty;
+            // Turbo raises the speed cap; speed eases toward the target so the
+            // boost ramps in and decays out smoothly.
+            const cap = turboT > 0 ? MAX_SPEED * TURBO_MULT : MAX_SPEED;
+            const rampSpeed = BASE_SPEED + distance * RAMP;
+            const target = turboT > 0 ? Math.max(rampSpeed, MAX_SPEED * 1.08) : Math.min(cap, rampSpeed);
+            speed += (target * speedPenalty - speed) * Math.min(1, dt * 3);
             distance += speed * dt;
             score = distance + passed * 25 + nears * 5;
+
+            // Traffic rolls forward on its own
+            for (const ob of obstacles) ob.s += ob.spd * dt;
+
+            // Turbo orbs: spawn ahead, drift with a slow forward speed, collect on overlap
+            while (nextPickupS < distance + DRAW_Z - 10) {
+                pickups.push({ s: nextPickupS, cx: LANE_X[(Math.random() * LANE_COUNT) | 0], spd: 14, taken: false });
+                nextPickupS += 380 + Math.random() * 320;
+            }
+            for (let i = pickups.length - 1; i >= 0; i--) {
+                const p = pickups[i];
+                p.s += p.spd * dt;
+                const z = p.s - distance;
+                if (z < CAR_Z_FAR && z + 2 > CAR_Z_NEAR && Math.abs(carX - p.cx) < CAR_HW + 0.6) {
+                    collectTurbo(p);
+                    pickups.splice(i, 1);
+                } else if (z < 2) {
+                    pickups.splice(i, 1);
+                }
+            }
 
             while (nextSpawnS < distance + DRAW_Z - 10) {
                 const span = spawnPattern(nextSpawnS);
@@ -590,7 +822,13 @@ export function init(container) {
             }
 
             checkCollisions();
-            while (obstacles.length && obstacles[0].s - distance < 2) obstacles.shift();
+            // Cull traffic well behind the player (moving cars can drift spawn order)
+            let kept = 0;
+            for (let i = 0; i < obstacles.length; i++) {
+                if (obstacles[i].s - distance > -8) obstacles[kept++] = obstacles[i];
+            }
+            obstacles.length = kept;
+            scheduleMusic();
         } else if (state === 'crashing') {
             crashT += dt;
             const ts = crashT < 0.7 ? 0.35 : 0; // slow-mo, then freeze
@@ -625,11 +863,12 @@ export function init(container) {
         // Camera lags behind the car (the road swings under a near-centre car)
         camX += (carX * 0.7 - camX) * Math.min(1, dt * 7);
 
-        // Warp streaks
-        warpIntensity = Math.max(0, Math.min(1, (speed - MAX_SPEED * 0.7) / (MAX_SPEED * 0.3)));
+        // Warp streaks (scaled to the current speed cap so turbo intensifies them)
+        const cap = turboT > 0 ? MAX_SPEED * TURBO_MULT : MAX_SPEED;
+        warpIntensity = Math.max(0, Math.min(1, (speed - cap * 0.7) / (cap * 0.3)));
         if (warpIntensity > 0.02 && !reduced() && state === 'running') {
             for (const st of streaks) {
-                st.r += (140 + speed * 2.6) * dt * (0.4 + warpIntensity);
+                st.r += (140 + speed * 2.6) * dt * (0.4 + warpIntensity + (turboT > 0 ? 0.9 : 0));
                 if (st.r > 900) {
                     st.r = 30 + Math.random() * 80;
                     st.ang = Math.PI / 2 + (Math.random() - 0.5) * 2.26;
@@ -639,6 +878,8 @@ export function init(container) {
 
         // Effects decay
         shakeT += dt;
+        steerLock = Math.max(0, steerLock - dt);
+        steerRejectT = Math.max(0, steerRejectT - dt);
         flash = Math.max(0, flash - dt / 0.35);
         updateParticles(dt);
         for (let i = floaters.length - 1; i >= 0; i--) {
@@ -651,6 +892,9 @@ export function init(container) {
         engineGain.gain.setTargetAtTime(eg, audioCtx.currentTime, 0.12);
         engineOsc.frequency.setTargetAtTime(55 + speed * 1.05, audioCtx.currentTime, 0.1);
         engineFilter.frequency.setTargetAtTime(240 + speed * 7, audioCtx.currentTime, 0.1);
+
+        // Music bed fades in while racing, out otherwise
+        musicGain.gain.setTargetAtTime(state === 'running' ? 0.5 : 0, audioCtx.currentTime, 0.25);
 
         // Score readout (above the canvas)
         const s = Math.floor(score);
@@ -710,7 +954,7 @@ export function init(container) {
         roadQuad(-ROAD_W - 0.2, -ROAD_W + 0.2, Z_NEAR, DRAW_Z);
         roadQuad(ROAD_W - 0.2, ROAD_W + 0.2, Z_NEAR, DRAW_Z);
         ctx.fill();
-        // Lane dashes (magenta, 3 on / 3 off)
+        // Lane dashes (magenta, 3 on / 3 off) — dividers between the lanes
         ctx.fillStyle = 'rgba(244, 114, 182, 0.8)';
         ctx.beginPath();
         let d = Math.ceil((distance + Z_NEAR) / 6) * 6;
@@ -719,8 +963,9 @@ export function init(container) {
                 const z1 = Math.max(d - distance, Z_NEAR);
                 const z2 = Math.min(d + 3 - distance, DRAW_Z);
                 if (z2 > z1) {
-                    roadQuad(2 - 0.07, 2 + 0.07, z1, z2);
-                    roadQuad(-2 - 0.07, -2 + 0.07, z1, z2);
+                    for (const bx of laneDividers) {
+                        roadQuad(bx - 0.07, bx + 0.07, z1, z2);
+                    }
                 }
             }
             d += 6;
@@ -777,48 +1022,193 @@ export function init(container) {
         }
     }
 
+    function drawCarShape(ob, z1, z2, pal) {
+        const hw = ob.hw;
+        const h = ob.h;
+        const bodyTop = h * 0.55;
+        // Shadow
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.4)';
+        ctx.beginPath();
+        ctx.ellipse(px(ob.cx, z1), py(z1) + 1, hw * 1.15 * K / z1, 0.3 * K / z1, 0, 0, Math.PI * 2);
+        ctx.fill();
+        // Side face toward the camera
+        const sideX = camX < ob.cx ? ob.cx - hw : ob.cx + hw;
+        ctx.fillStyle = pal.dark;
+        ctx.beginPath();
+        path4to(ctx, [
+            [px(sideX, z1), pyw(z1, bodyTop)],
+            [px(sideX, z2), pyw(z2, bodyTop)],
+            [px(sideX, z2), py(z2)],
+            [px(sideX, z1), py(z1)]
+        ]);
+        ctx.fill();
+        // Body top + neon edge
+        ctx.fillStyle = pal.base;
+        ctx.beginPath();
+        path4to(ctx, [
+            [px(ob.cx - hw, z1), pyw(z1, bodyTop)],
+            [px(ob.cx + hw, z1), pyw(z1, bodyTop)],
+            [px(ob.cx + hw, z2), pyw(z2, bodyTop)],
+            [px(ob.cx - hw, z2), pyw(z2, bodyTop)]
+        ]);
+        ctx.fill();
+        ctx.strokeStyle = pal.edge;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        // Cabin roof + rear window
+        const cw = hw * 0.62;
+        const cz1 = z1 + ob.d * 0.3;
+        const cz2 = z2 - ob.d * 0.12;
+        ctx.fillStyle = pal.light;
+        ctx.beginPath();
+        path4to(ctx, [
+            [px(ob.cx - cw, cz1), pyw(cz1, h)],
+            [px(ob.cx + cw, cz1), pyw(cz1, h)],
+            [px(ob.cx + cw, cz2), pyw(cz2, h)],
+            [px(ob.cx - cw, cz2), pyw(cz2, h)]
+        ]);
+        ctx.fill();
+        const rw1 = px(ob.cx - cw, cz1);
+        const rw2 = px(ob.cx + cw, cz1);
+        const rwT = pyw(cz1, h);
+        const rwB = pyw(cz1, bodyTop);
+        ctx.fillStyle = '#0e1a38';
+        ctx.fillRect(rw1, rwT, rw2 - rw1, rwB - rwT);
+        ctx.fillStyle = 'rgba(34, 211, 238, 0.25)';
+        ctx.fillRect(rw1, rwT, rw2 - rw1, (rwB - rwT) * 0.4);
+        // Body rear face
+        const b1 = px(ob.cx - hw, z1);
+        const b2 = px(ob.cx + hw, z1);
+        const bt = pyw(z1, bodyTop);
+        const bb = py(z1);
+        const grad = ctx.createLinearGradient(0, bt, 0, bb);
+        grad.addColorStop(0, pal.base);
+        grad.addColorStop(1, pal.dark);
+        ctx.fillStyle = grad;
+        ctx.fillRect(b1, bt, b2 - b1, bb - bt);
+        // Taillight bar + glow
+        const t1 = px(ob.cx - hw * 0.85, z1);
+        const t2 = px(ob.cx + hw * 0.85, z1);
+        const tt = pyw(z1, bodyTop * 0.72);
+        const tb = pyw(z1, bodyTop * 0.4);
+        ctx.fillStyle = 'rgba(251, 113, 133, 0.35)';
+        ctx.fillRect(t1 - 2, tt - 2, t2 - t1 + 4, tb - tt + 4);
+        ctx.fillStyle = '#fb7185';
+        ctx.fillRect(t1, tt, t2 - t1, tb - tt);
+    }
+
+    function drawTruck(ob, z1, z2, pal) {
+        const hw = ob.hw;
+        const h = ob.h;
+        // Shadow
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+        ctx.beginPath();
+        ctx.ellipse(px(ob.cx, z1), py(z1) + 1, hw * 1.1 * K / z1, 0.35 * K / z1, 0, 0, Math.PI * 2);
+        ctx.fill();
+        // Cargo-box side toward the camera
+        const sideX = camX < ob.cx ? ob.cx - hw : ob.cx + hw;
+        ctx.fillStyle = pal.dark;
+        ctx.beginPath();
+        path4to(ctx, [
+            [px(sideX, z1), pyw(z1, h)],
+            [px(sideX, z2), pyw(z2, h)],
+            [px(sideX, z2), py(z2)],
+            [px(sideX, z1), py(z1)]
+        ]);
+        ctx.fill();
+        // Box top + neon edge
+        ctx.fillStyle = pal.light;
+        ctx.beginPath();
+        path4to(ctx, [
+            [px(ob.cx - hw, z1), pyw(z1, h)],
+            [px(ob.cx + hw, z1), pyw(z1, h)],
+            [px(ob.cx + hw, z2), pyw(z2, h)],
+            [px(ob.cx - hw, z2), pyw(z2, h)]
+        ]);
+        ctx.fill();
+        ctx.strokeStyle = pal.edge;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        // Rear face
+        const b1 = px(ob.cx - hw, z1);
+        const b2 = px(ob.cx + hw, z1);
+        const bt = pyw(z1, h);
+        const bb = py(z1);
+        const grad = ctx.createLinearGradient(0, bt, 0, bb);
+        grad.addColorStop(0, pal.base);
+        grad.addColorStop(1, pal.dark);
+        ctx.fillStyle = grad;
+        ctx.fillRect(b1, bt, b2 - b1, bb - bt);
+        // Rear-door split line
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.35)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(px(ob.cx, z1), bt);
+        ctx.lineTo(px(ob.cx, z1), bb);
+        ctx.stroke();
+        // Bumper
+        const bumpT = pyw(z1, h * 0.14);
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.4)';
+        ctx.fillRect(b1, bumpT, b2 - b1, bb - bumpT);
+        // Taillight pairs + glow
+        const lt = pyw(z1, h * 0.34);
+        const lb = pyw(z1, h * 0.2);
+        const lights = [];
+        for (const sx of [ob.cx - hw * 0.78, ob.cx + hw * 0.78]) {
+            const x1 = px(sx - 0.3, z1);
+            const x2 = px(sx + 0.3, z1);
+            lights.push([x1, x2]);
+        }
+        ctx.fillStyle = 'rgba(251, 113, 133, 0.3)';
+        for (const [x1, x2] of lights) ctx.fillRect(x1 - 2, lt - 2, x2 - x1 + 4, lb - lt + 4);
+        ctx.fillStyle = '#fb7185';
+        for (const [x1, x2] of lights) ctx.fillRect(x1, lt, x2 - x1, lb - lt);
+    }
+
     function drawObstacles() {
-        // Array is nearest-first; iterate far → near for correct layering
-        for (let i = obstacles.length - 1; i >= 0; i--) {
-            const ob = obstacles[i];
+        // Collect visible traffic, then draw far → near for correct layering
+        const visible = [];
+        for (const ob of obstacles) {
             if (ob.hit) continue;
             const z = ob.s - distance;
             if (z < 2.5 || z > DRAW_Z) continue;
-            const z1 = z;
-            const z2 = z + ob.d;
-            const nLx = px(ob.cx - ob.hw, z1);
-            const nRx = px(ob.cx + ob.hw, z1);
-            const fLx = px(ob.cx - ob.hw, z2);
-            const fRx = px(ob.cx + ob.hw, z2);
-            const yB1 = py(z1);
-            const yT1 = pyw(z1, ob.h);
-            const yB2 = py(z2);
-            const yT2 = pyw(z2, ob.h);
-            const pal = OBS[ob.colorIdx];
+            visible.push([z, ob]);
+        }
+        visible.sort((a, b) => b[0] - a[0]);
+        for (const [z, ob] of visible) {
+            const pal = OBS[ob.colorIdx % OBS.length];
             ctx.globalAlpha = Math.min(1, (DRAW_Z - z) / 70);
-            // Side face (the one facing the camera)
-            if (camX < ob.cx) {
-                ctx.fillStyle = pal.dark;
-                ctx.beginPath();
-                path4to(ctx, [[nRx, yT1], [fRx, yT2], [fRx, yB2], [nRx, yB1]]);
-                ctx.fill();
-            } else if (camX > ob.cx) {
-                ctx.fillStyle = pal.dark;
-                ctx.beginPath();
-                path4to(ctx, [[nLx, yT1], [fLx, yT2], [fLx, yB2], [nLx, yB1]]);
-                ctx.fill();
-            }
-            // Near face (axis-aligned at fixed z)
-            ctx.fillStyle = pal.base;
-            ctx.fillRect(nLx, yT1, nRx - nLx, yB1 - yT1);
-            // Top face + neon edge
-            ctx.fillStyle = pal.light;
+            if (ob.kind === 'truck') drawTruck(ob, z, z + ob.d, pal);
+            else drawCarShape(ob, z, z + ob.d, pal);
+            ctx.globalAlpha = 1;
+        }
+    }
+
+    function drawPickups(t) {
+        for (const p of pickups) {
+            const z = p.s - distance;
+            if (z < 2.5 || z > DRAW_Z) continue;
+            const bob = reduced() ? 0 : Math.sin(t * 5 + p.s) * 0.15;
+            const pulse = reduced() ? 1 : 1 + 0.12 * Math.sin(t * 8 + p.s);
+            const sx = px(p.cx, z);
+            const sy = pyw(z, 1.1 + bob);
+            const r = Math.max(2, 0.55 * K / z) * pulse;
+            ctx.globalAlpha = Math.min(1, (DRAW_Z - z) / 70);
+            const halo = ctx.createRadialGradient(sx, sy, r * 0.2, sx, sy, r * 2.2);
+            halo.addColorStop(0, 'rgba(253, 224, 71, 0.55)');
+            halo.addColorStop(1, 'rgba(253, 224, 71, 0)');
+            ctx.fillStyle = halo;
             ctx.beginPath();
-            path4to(ctx, [[nLx, yT1], [nRx, yT1], [fRx, yT2], [fLx, yT2]]);
+            ctx.arc(sx, sy, r * 2.2, 0, Math.PI * 2);
             ctx.fill();
-            ctx.strokeStyle = pal.edge;
-            ctx.lineWidth = 1.5;
-            ctx.stroke();
+            const core = ctx.createRadialGradient(sx - r * 0.3, sy - r * 0.3, r * 0.1, sx, sy, r);
+            core.addColorStop(0, '#fffbeb');
+            core.addColorStop(0.5, '#fde047');
+            core.addColorStop(1, '#f97316');
+            ctx.fillStyle = core;
+            ctx.beginPath();
+            ctx.arc(sx, sy, r, 0, Math.PI * 2);
+            ctx.fill();
             ctx.globalAlpha = 1;
         }
     }
@@ -836,7 +1226,11 @@ export function init(container) {
             bounce = Math.sin(c * 9) * 7 * (1 - c);
         }
         const spin = (state === 'crashing' || state === 'over') ? Math.min(1, crashT / 0.7) * 2.4 : 0;
-        const roll = bank * 0.35 + (spin > 0 && !reduced() ? spin : 0);
+        let roll = bank * 0.35 + (spin > 0 && !reduced() ? spin : 0);
+        // Recoil when an opposite lane change is steering-locked
+        if (steerRejectT > 0 && !reduced()) {
+            roll -= lastSteerDir * 0.3 * Math.sin(Math.min(1, steerRejectT / 0.22) * Math.PI);
+        }
         const x = carX;
         const zR = CAR_Z_NEAR;
         const zF = CAR_Z_FAR;
@@ -947,7 +1341,7 @@ export function init(container) {
         ctx.fillText(scoreText, 14, 12);
         ctx.font = '600 14px system-ui, -apple-system, sans-serif';
         ctx.lineWidth = 3;
-        ctx.fillStyle = '#a5b4fc';
+        ctx.fillStyle = turboT > 0 ? '#fde047' : '#a5b4fc';
         ctx.strokeText(`${Math.round(speed * 2.2)} km/h`, 14, 48);
         ctx.fillText(`${Math.round(speed * 2.2)} km/h`, 14, 48);
         ctx.fillStyle = '#c4b5fd';
@@ -979,6 +1373,38 @@ export function init(container) {
             ctx.fill();
             ctx.globalAlpha = 1;
         }
+        // Turbo countdown / steering-lock indicator (top centre)
+        ctx.textAlign = 'center';
+        if (turboT > 0) {
+            const pulse = reduced() ? 1 : 1 + 0.07 * Math.sin(performance.now() / 70);
+            ctx.font = `800 ${Math.round(17 * pulse)}px system-ui, -apple-system, sans-serif`;
+            ctx.lineWidth = 4;
+            ctx.strokeStyle = 'rgba(11, 14, 26, 0.85)';
+            const label = `TURBO ${Math.ceil(turboT)}s`;
+            ctx.strokeText(label, W / 2, 12);
+            ctx.fillStyle = turboT < 1.5 ? '#fbbf24' : '#fde047';
+            ctx.fillText(label, W / 2, 12);
+            const bw = 96;
+            ctx.fillStyle = 'rgba(253, 224, 71, 0.25)';
+            ctx.fillRect(W / 2 - bw / 2, 36, bw, 4);
+            ctx.fillStyle = '#fde047';
+            ctx.fillRect(W / 2 - bw / 2, 36, bw * (turboT / turboDur), 4);
+        } else if (steerLock > 0) {
+            const locked = steerRejectT > 0;
+            ctx.font = '700 10px system-ui, -apple-system, sans-serif';
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = 'rgba(11, 14, 26, 0.85)';
+            const label = locked ? 'STEERING LOCKED' : 'STEER';
+            ctx.strokeText(label, W / 2, 12);
+            ctx.fillStyle = locked ? '#fb7185' : 'rgba(165, 180, 252, 0.85)';
+            ctx.fillText(label, W / 2, 12);
+            const bw = 64;
+            ctx.fillStyle = 'rgba(165, 180, 252, 0.25)';
+            ctx.fillRect(W / 2 - bw / 2, 28, bw, 3);
+            ctx.fillStyle = '#a5b4fc';
+            ctx.fillRect(W / 2 - bw / 2, 28, bw * (1 - steerLock / steerLockMax), 3);
+        }
+        ctx.textAlign = 'left';
     }
 
     function drawFloaters() {
@@ -1057,6 +1483,7 @@ export function init(container) {
         drawRoad();
         drawProps();
         drawObstacles();
+        drawPickups(t);
         drawFog();
         drawCar(t);
         drawParticles();
@@ -1102,10 +1529,14 @@ export function init(container) {
     // ---------- Input ----------
     function keyDownHandler(e) {
         if (destroyed) return;
+        if (state === 'menu') {
+            menuKeydown(e);
+            return;
+        }
         if (state === 'over') {
             if (!overlayOpen && (e.code === 'Space' || e.code === 'Enter')) {
                 e.preventDefault();
-                resetRun();
+                showMenu();
             }
             return;
         }
@@ -1126,14 +1557,14 @@ export function init(container) {
     let touching = false;
     let lastTX = 0;
     function touchStartHandler(e) {
-        if (destroyed || state === 'over' || state === 'crashing') return;
+        if (destroyed || (state !== 'countdown' && state !== 'running')) return;
         e.preventDefault();
         resumeAudio();
         touching = true;
         lastTX = e.touches[0].clientX;
     }
     function touchMoveHandler(e) {
-        if (!touching || destroyed || state === 'over' || state === 'crashing') return;
+        if (!touching || destroyed || (state !== 'countdown' && state !== 'running')) return;
         e.preventDefault();
         const x = e.touches[0].clientX;
         const dx = x - lastTX;
@@ -1173,8 +1604,8 @@ export function init(container) {
         particles.length = 0;
         floaters.length = 0;
         nextSpawnS = 70;
-        carLane = 1;
-        carX = 0;
+        carLane = (LANE_COUNT / 2) | 0; // middle lane of the chosen road
+        carX = LANE_X[carLane];
         camX = 0;
         bank = 0;
         tween = null;
@@ -1188,6 +1619,16 @@ export function init(container) {
         shakeMag = 0;
         shakeT = 1;
         warpIntensity = 0;
+        steerLock = 0;
+        steerLockMax = 1;
+        steerRejectT = 0;
+        lastSteerDir = 0;
+        turboT = 0;
+        turboDur = 0;
+        pickups.length = 0;
+        nextPickupS = 320;
+        music.step = 0;
+        music.nextNote = 0;
         lastScoreShown = -1;
         canvas.style.filter = 'none';
         scoreDisplay.textContent = 'Score: 0';
@@ -1195,13 +1636,14 @@ export function init(container) {
     }
 
     bestScore = getScores()[0] ? getScores()[0].score : 0;
-    resetRun();
+    showMenu();
     rafId = requestAnimationFrame(frame);
 
     return {
         destroy: () => {
             destroyed = true;
             cancelAnimationFrame(rafId);
+            menuOverlay.remove();
             window.removeEventListener('keydown', keyDownHandler);
             window.removeEventListener('keydown', gestureResume);
             window.removeEventListener('pointerdown', gestureResume);

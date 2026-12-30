@@ -579,6 +579,51 @@ body {
     border-color: var(--border-strong);
 }
 
+/* ---- Neon Glide pre-run menu ---- */
+.menu-sub {
+    margin: 0 0 1.1rem;
+    color: var(--text-secondary);
+}
+
+.lane-picker {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.6rem;
+    margin-bottom: 1.4rem;
+}
+
+/* Lane options ride on the shared .btn pill so they match Start Race:
+   ghost outline when unselected, btn-primary-style accent fill when checked */
+.lane-btn {
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+    font-size: 1.2rem;
+    font-weight: 700;
+    line-height: 1.15;
+}
+
+.lane-btn-sub {
+    display: block;
+    font-size: 0.62rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+}
+
+.lane-btn[aria-checked="true"],
+.lane-btn[aria-checked="true"]:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-contrast);
+    filter: brightness(1.05);
+}
+
+.lane-btn[aria-checked="true"] .lane-btn-sub {
+    color: var(--accent-contrast);
+    opacity: 0.75;
+}
+
 @keyframes fade-in {
     from { opacity: 0; }
     to { opacity: 1; }
